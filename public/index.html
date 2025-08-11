@@ -452,7 +452,8 @@ function logLatency() {
           if (msg.type === 'stop_audio') {
             log('[WS] stop_audio received');
             if (audioEl) {
-              try { audioEl.pause(); audioEl.currentTime = 0; } catch(e) {}
+              //try { audioEl.pause(); audioEl.currentTime = 0; } catch(e) {}
+				 flushAudio();
             }
             setStatus('Idle');
             return;
@@ -596,3 +597,4 @@ stopBtn.onclick = () => {
 
 </body>
 </html>
+
