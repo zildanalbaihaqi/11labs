@@ -1,0 +1,497 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Voice Agent — Vanilla</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background:#0b1220; color:#e6eef8; padding:20px }
+    button { padding:8px 12px; margin-right:8px }
+    pre { background:#071028; padding:10px; border-radius:8px; height:200px; overflow:auto }
+  </style>
+</head>
+<body>
+  <h3>Voice Agent (vanilla)</h3>
+  <button id="startBtn">Start</button>
+  <button id="stopBtn" disabled>Stop</button>
+  <audio id="remoteAudio" autoplay></audio>
+  <pre id="log"></pre>
+
+<script>
+/*
+Vanilla port of user's useVoiceAgent core logic (transcription + TTS streaming + WS handling)
+Usage:
+  const agent = {/* supply agent object similar to original * /};
+  const api = useVoiceAgent(agent, (step, note) => { console.log('step done', step, note) });
+  api.startMic();
+  api.stopRecording();
+*/
+
+function useVoiceAgent(agent, markAgendaStepComplete) {
+  // ----- internal state (replacing refs/useState) -----
+  let micActive = false;
+  let loading = false;
+  let recordingUrl = null;
+
+  let pc = null;
+  let dc = null;
+  let recorder = null;
+  let audioEl = document.getElementById('remoteAudio'); // optional
+  let lastCompletedStep = null;
+  let currentToolStep = null;
+  let ws = null;
+  let audioCtx = null;
+  let analyser = null;
+  let activeSources = [];
+  let currentChunkMap = {};
+  let isSpeaking = false;
+  const toolSteps = agent?.toolSteps || [];
+  let playCursor = 0;
+  const ttsChunkIndex = {}; // { turnId: idx }
+  const agentID = agent?.id || 'default-agent';
+
+  const logEl = document.getElementById('log');
+  function log() {
+    const txt = Array.from(arguments).map(x => (typeof x === 'object' ? JSON.stringify(x) : String(x))).join(' ');
+    console.log(...arguments);
+    if (logEl) logEl.textContent += txt + '\n';
+  }
+
+  // ----- small helpers ported from original -----
+  function delay(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+  function safeJsonParse(raw) {
+    try {
+      raw = raw.trim();
+      return JSON.parse(raw);
+    } catch (e) {
+      const firstClosing = raw.indexOf('}') + 1;
+      if (firstClosing > 0) {
+        const sliced = raw.slice(0, firstClosing);
+        try { return JSON.parse(sliced); } catch (inner) { console.error('Still invalid:', inner); return null; }
+      }
+      console.error('Invalid JSON input:', e);
+      return null;
+    }
+  }
+
+  function normalizeLabel(label) {
+    return label.toLowerCase().replace(/\s+/g, '_').trim();
+  }
+
+  function shouldGoTo(stepId, context, ag) {
+    const rule = ag.branchingRulesByStep?.[stepId];
+    if (!rule || !rule.condition) return false;
+    return Object.entries(rule.condition).every(([key, expected]) => (context?.[key] === expected));
+  }
+
+  function getNextStepConsideringCondition(currentStepId, ag, args) {
+    const outgoingEdges = (ag.edges || []).filter(e => e.source === currentStepId);
+    if (outgoingEdges.length === 1) return outgoingEdges[0].target;
+    for (const edge of outgoingEdges) {
+      const condition = edge.data?.condition;
+      if (!condition) continue;
+      const conditionValue = typeof condition === 'string' ? condition : String(condition);
+      const matches = Object.values(args).some(val => String(val).toLowerCase() === conditionValue.toLowerCase());
+      if (matches) return edge.target;
+    }
+    const fallback = outgoingEdges.find(e => !e.data?.condition);
+    if (fallback) return fallback.target;
+    for (const edge of outgoingEdges) {
+      const condition = edge.data?.condition; if (!condition) continue;
+      const targetId = edge.target;
+      const targetLabel = ag.labels?.[targetId];
+      if (!targetLabel) continue;
+      const normalized = normalizeLabel(targetLabel);
+      if (normalized === condition.toLowerCase()) return targetId;
+    }
+    const uniqueTargets = new Set(outgoingEdges.map(e => e.target));
+    if (uniqueTargets.size === 1) return [...uniqueTargets][0];
+    return null;
+  }
+
+  function getPrompt(step) { return agent.promptsByStep?.[step] ?? null; }
+  function getToolForStep(ag, stepId) {
+    const schema = ag.functionSchemasByStep?.[stepId];
+    if (!schema || schema.type !== 'function') return [];
+    if (!schema.parameters || !schema.parameters.properties) return [];
+    if (Object.keys(schema.parameters.properties).length === 0) return [];
+    const fnName = schema.name; if (!fnName || fnName.trim() === '') return [];
+    return [{ type: 'function', name: fnName, description: schema.description, parameters: { type: 'object', properties: schema.parameters.properties, required: schema.parameters.required ?? [] } }];
+  }
+  function getFunctionNameForStep(step) { return agent.functionSchemasByStep?.[step]?.name ?? null; }
+
+// ----- WebSocket message send helpers -----
+function sendMessage(wsInst, payload) {
+  if (!wsInst || wsInst.readyState !== WebSocket.OPEN) {
+    console.warn("[sendMessage] ws not open", payload);
+    return;
+  }
+  try {
+    wsInst.send(typeof payload === "string" ? payload : JSON.stringify(payload));
+  } catch (err) {
+    console.error("[sendMessage] send failed", err);
+  }
+}
+
+function sendTranscriptToWS(wsInst, transcript) {
+  if (!wsInst) return;
+  const payload = {
+    type: "transcript",
+    timestamp: Date.now(),
+    transcript
+  };
+  sendMessage(wsInst, payload);
+}
+
+async function sendPrompt(wsInst, agentId, prompt, toolsForStep = []) {
+  if (!wsInst) return;
+
+  try {
+    // Ambil agent.json langsung dari public
+    const res = await fetch("/agent.json"); // otomatis dari /public/agent.json
+    const agentData = await res.json();
+
+    const persona = agentData.persona?.trim() || "";
+    const instructions = `${persona}\n\n${prompt}`.trim();
+
+    const payload = {
+      event_id: `event_${Date.now()}`,
+      type: "session.update",
+      session: {
+        instructions,
+        tool_choice:
+          toolsForStep.length === 1
+            ? { type: "function", name: toolsForStep[0].name }
+            : "auto",
+        tools: toolsForStep,
+        modalities: ["text"]
+      }
+    };
+
+    sendMessage(wsInst, payload);
+  } catch (err) {
+    console.error("Failed to load agent.json:", err);
+  }
+}
+
+
+function sendTextMessage(wsInst, text) {
+  if (!wsInst) return;
+  const now = Date.now();
+  const messageId = `msg_${now}`;
+
+  // Kirim pesan user
+  if (text.trim()) {
+    const userMessage = {
+      event_id: `event_${now}`,
+      type: "conversation.item.create",
+      previous_item_id: null,
+      item: {
+        id: messageId,
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text }]
+      }
+    };
+    sendMessage(wsInst, userMessage);
+  }
+
+  // Minta respons
+  const responseCreate = {
+    event_id: `event_${now + 1}`,
+    type: "response.create",
+    response: { modalities: ["text"] }
+  };
+  sendMessage(wsInst, responseCreate);
+}
+
+
+  // ----- audio playback for TTS (PCM chunks base64 -> Int16 -> AudioBuffer scheduling) -----
+  async function playPcmAudio(pcmBytes, turnId, chunkIndex) {
+    if (!audioCtx) {
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+      playCursor = audioCtx.currentTime;
+    }
+    const ctx = audioCtx;
+    // convert Int16 bytes -> Float32 samples
+    const view = new DataView(pcmBytes.buffer);
+    const samples = new Float32Array(pcmBytes.byteLength / 2);
+    for (let i = 0; i < samples.length; i++) {
+      samples[i] = view.getInt16(i * 2, true) / 32768;
+    }
+    const buffer = ctx.createBuffer(1, samples.length, 16000);
+    buffer.copyToChannel(samples, 0);
+
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.connect(ctx.destination);
+
+    const now = ctx.currentTime;
+    const scheduledTime = Math.max(now, playCursor);
+    log(`Chunk ${chunkIndex} for turn ${turnId} scheduled at ${scheduledTime} (now ${now})`);
+    source.start(scheduledTime);
+
+    playCursor = scheduledTime + buffer.duration;
+
+    activeSources.push({ source, turnId, chunkIndex });
+    currentChunkMap[turnId] = chunkIndex;
+
+    source.onended = () => {
+      activeSources = activeSources.filter(s => s.source !== source);
+      const stillPlaying = activeSources.some(s => s.turnId === turnId);
+      if (!stillPlaying) {
+        delete currentChunkMap[turnId];
+        delete ttsChunkIndex[turnId];
+        onTTSEnd();
+      }
+      if (activeSources.length === 0) isSpeaking = false;
+      log(`Chunk ${chunkIndex} for turn ${turnId} finished; audioCtx.currentTime=${ctx.currentTime}`);
+    };
+  }
+
+  function flushAudio() {
+    log('🔇 Flushing TTS playback...');
+    activeSources.forEach(({ source }) => {
+      try { source.stop(); } catch (e) {}
+    });
+    activeSources = [];
+    playCursor = audioCtx?.currentTime || 0;
+  }
+
+  // ----- silence timer + transcript helpers -----
+  let silenceTimer = null;
+  function onTTSEnd() {
+    if (silenceTimer) clearTimeout(silenceTimer);
+    silenceTimer = setTimeout(() => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ event: 'user_silent' }));
+        log('user silent event sent');
+      }
+    }, 2000);
+  }
+  function onTranscript() {
+    if (silenceTimer) { clearTimeout(silenceTimer); silenceTimer = null; }
+  }
+
+  // ----- main public functions: startMic & stopRecording -----
+  async function startMic() {
+    loading = true;
+    log('[startMic] fetching token for agent', agentID);
+
+    const tokenRes = await fetch('/api/transcript/', { method: 'GET', headers: { 'Content-Type': 'application/json' } });
+    const tokenJson = await tokenRes.json();
+    const client_secret = tokenJson.client_secret;
+    if (!client_secret) { log('[startMic] missing client_secret'); return; }
+
+    // create peer connection
+    pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+
+    let remoteStream = null;
+    const audioChunks = [];
+    let micReady = false;
+    let remoteReady = false;
+
+    // get mic
+    const micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+
+    // setup WS (backend)
+    ws = new WebSocket('wss://valiaws.up.railway.app');
+    ws.onopen = () => { log('[WS] Connected'); };
+    ws.onmessage = async (event) => {
+      try {
+        const msg = safeJsonParse(event.data);
+        if (!msg) return;
+
+        // replicate all original cases that user needs
+        if (msg.type === 'openai_ready') {
+          const firstStep = toolSteps[0];
+          currentToolStep = firstStep;
+          const prompt = getPrompt(firstStep);
+          log('openai_ready received', msg);
+
+            const toolsForStep = getToolForStep(agent, firstStep);
+            await delay(50);
+            await sendPrompt(ws, agentID, prompt, toolsForStep);
+          
+          return;
+        }
+
+        if (msg.type === 'session.updated') {
+          log('session.updated');
+          await delay(50);
+          await sendTranscriptToWS(ws, 'hi');
+          return;
+        }
+
+        if (msg.type === 'response.done' && Array.isArray(msg.response?.output)) {
+          for (const item of msg.response.output) {
+            if (item?.type === 'function_call' && item?.status === 'completed') {
+              const expectedFunctionName = getFunctionNameForStep(currentToolStep, agent);
+              log('function_call completed:', item);
+              if (!expectedFunctionName || item.name !== expectedFunctionName) return;
+              let args = {};
+              try { args = safeJsonParse(item.arguments || '{}') || {}; } catch (err) { console.error('parse args fail', err); return; }
+
+              const currentStep = currentToolStep;
+              if (currentStep === lastCompletedStep) return;
+
+              const note = Object.entries(args).map(([k,v]) => `${k}: ${v}`).join('\n');
+              markAgendaStepComplete(currentStep, note);
+              lastCompletedStep = currentStep;
+
+              const nextStep = getNextStepConsideringCondition(currentStep, agent, args);
+              if (nextStep) {
+                currentToolStep = nextStep;
+                await delay(50);
+                await sendToolPrompt(nextStep);
+              }
+            }
+          }
+          return;
+        }
+
+        // tts_audio -> base64 audio PCM
+        if (msg.type === 'tts_audio' && msg.audio) {
+          try {
+            const turnId = msg.turnId;
+            const bytes = Uint8Array.from(atob(msg.audio), c => c.charCodeAt(0));
+            if (!ttsChunkIndex[turnId]) ttsChunkIndex[turnId] = 1; else ttsChunkIndex[turnId]++;
+            const chunkIndex = ttsChunkIndex[turnId];
+            await playPcmAudio(bytes, turnId, chunkIndex);
+            isSpeaking = true;
+          } catch (err) { console.warn('Failed decode TTS', err); }
+        }
+
+        if (msg.type === 'final_response') {
+          log('🟢 Final:', msg.text);
+        }
+
+        if (msg.type === 'transcript') {
+          log('📩 Server transcript:', msg.text);
+          onTranscript();
+          if (isSpeaking) { flushAudio(); isSpeaking = false; }
+        }
+
+        if (msg.type === 'stop_audio') {
+          log('stop_audio received');
+          // stop remote audio element if used
+          if (audioEl) { try { audioEl.pause(); audioEl.currentTime = 0; } catch (e) {} }
+        }
+      } catch (err) {
+        console.error('[WS] Message error:', err);
+      }
+    };
+
+    // helper used later by sendToolPrompt which references ws
+    async function sendToolPrompt(step) {
+      const prompt = getPrompt(step);
+      const toolsForStep = getToolForStep(agent, step);
+      if (!prompt) { console.warn('No prompt for step', step); return; }
+      currentToolStep = step;
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        console.warn('DataChannel not ready, cannot send prompt.');
+        return;
+      }
+      await sendPrompt(ws, agentID, prompt, toolsForStep);
+      log('sent tool prompt for', step);
+    }
+
+    // --- simplify recording logic out: no recorder/canvas ---
+    micReady = true;
+
+    // attach mic to peer
+    pc.addTrack(micStream.getAudioTracks()[0]);
+
+    pc.ontrack = (e) => {
+      remoteStream = e.streams[0];
+      if (audioEl) audioEl.srcObject = remoteStream;
+      remoteReady = true;
+      // no recording: we don't start combined recording
+      log('pc.ontrack - remote stream attached');
+    };
+
+    // create datacannel and handlers
+    dc = pc.createDataChannel('oai-events');
+    dc.onopen = () => {
+      loading = false;
+      micActive = true;
+      log('DataChannel open');
+    };
+
+    dc.onmessage = async (e) => {
+      let msg;
+      try { msg = JSON.parse(e.data); } catch (err) { console.warn('Invalid JSON (dc):', e.data, err); return; }
+      // only interested in transcript event for forwarding
+      if (msg.type === 'conversation.item.input_audio_transcription.completed') {
+        const transcript = msg.transcript || '';
+        log('dc transcript:', transcript);
+        await sendTranscriptToWS(ws, transcript);
+      }
+    };
+
+    // offer / answer to OpenAI Realtime
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+
+    const baseUrl = 'https://api.openai.com/v1/realtime';
+    const model = 'transcription';
+    log('[startMic] posting offer to realtime');
+    const sdpResponse = await fetch(`${baseUrl}?intent=${model}`, {
+      method: 'POST',
+      body: offer.sdp,
+      headers: {
+        Authorization: `Bearer ${client_secret.value || client_secret}`,
+        'Content-Type': 'application/sdp'
+      }
+    });
+
+    const answerSdp = await sdpResponse.text();
+    const answer = { type: 'answer', sdp: answerSdp };
+    await pc.setRemoteDescription(answer);
+
+    log('[startMic] WebRTC established');
+  } // end startMic
+
+  // ----- stop -----
+  function stopRecording() {
+    try { recorder && recorder.state !== 'inactive' && recorder.stop(); } catch (e) {}
+    if (pc) {
+      try { pc.getSenders().forEach(s => s.track?.stop()); } catch(e) {}
+      try { pc.close(); } catch(e) {}
+      pc = null;
+    }
+    if (dc) { try { dc.close(); } catch(e) {} dc = null; }
+    if (ws) { try { ws.close(); } catch(e) {} ws = null; }
+    if (audioCtx) { try { audioCtx.close(); } catch(e) {} audioCtx = null; }
+    analyser = null;
+    micActive = false;
+    log('stopped');
+  }
+
+  // expose public API
+  return {
+    startMic,
+    stopRecording,
+    get recordingUrl() { return recordingUrl; },
+    isMicActive() { return micActive; }
+  };
+} // end useVoiceAgent
+
+// ---- quick demo hook-up so file is usable out-of-the-box ----
+const demoAgent = {
+  id: 'agent-2d60fac5',
+  toolSteps: [],
+  promptsByStep: {},
+  functionSchemasByStep: {},
+  edges: [],
+  labels: {},
+  branchingRulesByStep: {}
+};
+const api = useVoiceAgent(demoAgent, (step, note) => { console.log('agenda done', step, note); });
+
+document.getElementById('startBtn').onclick = () => { api.startMic(); document.getElementById('stopBtn').disabled = false; document.getElementById('startBtn').disabled = true; };
+document.getElementById('stopBtn').onclick = () => { api.stopRecording(); document.getElementById('stopBtn').disabled = true; document.getElementById('startBtn').disabled = false; };
+
+</script>
+</body>
+</html>
